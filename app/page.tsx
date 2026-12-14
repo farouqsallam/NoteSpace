@@ -1,69 +1,155 @@
-import Image from "next/image";
+import { Suspense } from "react";
+import { redirect } from "next/navigation";
+import { WorkspaceShell } from "@/components/workspace/workspace-shell";
+import type { Tables } from "@/lib/supabase/database.types";
+import { createClient } from "@/lib/supabase/server";
+import type {
+  WorkspaceMemberWithProfile,
+  WorkspaceRole,
+} from "@/lib/workspace-permissions";
 
-export default function Home() {
+type HomeSearchParams = Promise<{
+  workspace?: string;
+  file?: string;
+}>;
+
+async function WorkspaceLoader({
+  searchParams,
+}: {
+  searchParams: HomeSearchParams;
+}) {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    redirect("/login");
+  }
+
+  const params = await searchParams;
+
+  const [{ data: profile }, { data: workspacesData }, { data: myMemberships }] =
+    await Promise.all([
+      supabase
+        .from("profiles")
+        .select("display_name")
+        .eq("id", user.id)
+        .maybeSingle(),
+      supabase
+        .from("workspaces")
+        .select("*")
+        .order("created_at", { ascending: true }),
+      supabase
+        .from("workspace_members")
+        .select("workspace_id, role")
+        .eq("user_id", user.id),
+    ]);
+
+  const workspaces = workspacesData ?? [];
+  const memberRolesByWorkspace: Record<string, WorkspaceRole> = {};
+  for (const membership of myMemberships ?? []) {
+    memberRolesByWorkspace[membership.workspace_id] = membership.role;
+  }
+
+  const activeWorkspace =
+    workspaces.find((w) => w.id === params.workspace) ?? workspaces[0] ?? null;
+
+  const activeRole: WorkspaceRole | null = activeWorkspace
+    ? (memberRolesByWorkspace[activeWorkspace.id] ??
+      (activeWorkspace.owner_id === user.id ? "owner" : null))
+    : null;
+
+  let folders: Tables<"folders">[] = [];
+  let files: Tables<"files">[] = [];
+  let activeMembers: WorkspaceMemberWithProfile[] = [];
+
+  if (activeWorkspace) {
+    const [foldersResult, filesResult, membersResult] = await Promise.all([
+      supabase
+        .from("folders")
+        .select("*")
+        .eq("workspace_id", activeWorkspace.id)
+        .order("name", { ascending: true }),
+      supabase
+        .from("files")
+        .select("*")
+        .eq("workspace_id", activeWorkspace.id)
+        .order("updated_at", { ascending: false }),
+      supabase
+        .from("workspace_members")
+        .select("workspace_id, user_id, role, profiles(email, display_name)")
+        .eq("workspace_id", activeWorkspace.id),
+    ]);
+
+    folders = foldersResult.data ?? [];
+    files = filesResult.data ?? [];
+
+    activeMembers = (membersResult.data ?? [])
+      .map((row) => {
+        const joinedProfile = Array.isArray(row.profiles)
+          ? row.profiles[0]
+          : row.profiles;
+        return {
+          workspace_id: row.workspace_id,
+          user_id: row.user_id,
+          role: row.role,
+          email: joinedProfile?.email ?? "",
+          display_name: joinedProfile?.display_name ?? null,
+        };
+      })
+      .sort((a, b) => {
+        if (a.role === "owner") return -1;
+        if (b.role === "owner") return 1;
+        return a.email.localeCompare(b.email);
+      });
+  }
+
+  const displayName =
+    profile?.display_name ?? user.email?.split("@")[0] ?? "User";
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+    <WorkspaceShell
+      currentUserId={user.id}
+      userEmail={user.email ?? ""}
+      displayName={displayName}
+      workspaces={workspaces}
+      memberRolesByWorkspace={memberRolesByWorkspace}
+      activeWorkspace={activeWorkspace}
+      activeRole={activeRole}
+      activeMembers={activeMembers}
+      folders={folders}
+      files={files}
+      initialFileId={params.file ?? null}
+    />
+  );
+}
+
+export default function HomePage({
+  searchParams,
+}: {
+  searchParams: HomeSearchParams;
+}) {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen flex-1 bg-gradient-to-br from-sky-50/60 via-white to-blue-50/70">
+          <div className="hidden w-72 shrink-0 border-r border-blue-100 bg-white p-4 lg:block">
+            <div className="h-9 w-36 animate-pulse rounded-xl bg-blue-50" />
+            <div className="mt-6 h-14 animate-pulse rounded-xl bg-blue-50" />
+            <div className="mt-6 space-y-2">
+              <div className="h-8 animate-pulse rounded-lg bg-blue-50/70" />
+              <div className="h-8 animate-pulse rounded-lg bg-blue-50/70" />
+              <div className="h-8 animate-pulse rounded-lg bg-blue-50/70" />
+            </div>
+          </div>
+          <div className="flex-1 p-8">
+            <div className="mx-auto h-44 max-w-5xl animate-pulse rounded-2xl border border-blue-100 bg-white" />
+          </div>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
-    </div>
+      }
+    >
+      <WorkspaceLoader searchParams={searchParams} />
+    </Suspense>
   );
 }
